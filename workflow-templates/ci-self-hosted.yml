@@ -10,6 +10,9 @@ name: CI
 # curl against the REST API when a step needs it. No secrets on this pool:
 # deploy jobs go to a trusted per-repo container (ask ops).
 
+# Slow checks or a long queue? Read "PR checks for a monorepo" in
+# https://github.com/consolelabs/devkit/blob/master/docs/impl-playbook/ci-cd-pipeline.md
+
 on:
   pull_request:
   push:
@@ -20,7 +23,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A new push stops the old run of a pull request. A running main run finishes: a deploy reads it.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
