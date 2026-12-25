@@ -19,7 +19,7 @@ Workflows any dwarvesf repo can call from its own `.github/workflows/`:
   instead of GitHub-hosted runners. Trusted CI only.
 
 - `macos-app-ci.yml`: mirror of the consolelabs macOS app CI workflow (tests in the
-  `macos-ui` VM runner, Release build in the `macos-build` VM runner). Standard:
+  `macos-ui` VM runner, Release build after the tests in the same VM). Standard:
   consolelabs/.github `docs/macos-app-ci.md`; org template "Dwarves macOS app CI".
 
 To adopt `mini-ci`, add one job:
