@@ -21,9 +21,14 @@ name: macos app ci
 # A test goes where its needs put it. Logic tests (logic_scheme), build-for-testing and iOS
 # Simulator runs go to the build runner; app-hosted and render tests (screen_scheme) go to the
 # screen runner, the only one that may open an app. test_scheme still works: it is the old name
-# of screen_scheme. All jobs run inside the macOS VM on the Mac Mini, never on the host. Each job
-# keeps its own DerivedData and SwiftPM checkouts on the VM disk between runs; no actions/cache
-# round trip. No job runs as the Mini's own user, so a collaborator's workflow edit cannot reach it.
+# of screen_scheme. All jobs run inside a macOS VM on the Mac Mini, never on the host. Each job
+# gets its own throwaway VM, deleted when the job ends, so DerivedData and SwiftPM checkouts do
+# not carry over to the next run: every run builds cold. No actions/cache round trip. No job runs
+# as the Mini's own user, so a collaborator's workflow edit cannot reach it.
+#
+# One VM per run of a screen app: on a default-branch push or manual run, the "test" job also
+# builds release_scheme after the tests, even when they fail. The "release" job runs only for a
+# caller with no screen_scheme or test_scheme. A test_runner override must be able to build Release.
 #
 # Cancel superseded PR runs in the caller. A group here would collide with the caller's own,
 # because inside a reusable workflow github.workflow is the caller's workflow name.
@@ -83,7 +88,7 @@ on:
         type: string
         default: '["self-hosted", "macos-ui"]'
       build_runner:
-        description: JSON label list for the logic job, build-for-testing and iOS Simulator runs, path detection and the Release build
+        description: JSON label list for the logic job, build-for-testing and iOS Simulator runs, path detection and a Release build with no screen job
         type: string
         default: '["self-hosted", "macos-build"]'
 
@@ -182,7 +187,11 @@ jobs:
       && (inputs.screen_scheme != '' || inputs.test_scheme != '')
       && !(needs.detect.result == 'success' && needs.detect.outputs.run == 'false') }}
     runs-on: ${{ fromJSON((inputs.test_action == 'build-for-testing' || contains(inputs.destination, 'iOS Simulator')) && inputs.build_runner || inputs.test_runner) }}
-    timeout-minutes: 20
+    # Room for the tests and the Release build; each has its own 20 minute limit, so a hung
+    # test cannot take the Release build's time.
+    timeout-minutes: 45
+    env:
+      RELEASE_HERE: ${{ inputs.release_scheme != '' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -197,6 +206,7 @@ jobs:
       # Ad hoc signing: a runner LaunchAgent cannot reach a login-keychain signing key.
       # No -quiet here: it hides the assertion text of a failing test.
       - name: Test
+        timeout-minutes: 20
         env:
           PROJECT: ${{ inputs.project }}
           SCHEME: ${{ inputs.screen_scheme != '' && inputs.screen_scheme || inputs.test_scheme }}
@@ -217,10 +227,46 @@ jobs:
 
       - name: Quit the test host
         if: always()
-        run: pkill -f "$HOME/ci-cache/${GITHUB_REPOSITORY//\//_}/test/Build/" || true
+        run: |
+          host="$HOME/ci-cache/${GITHUB_REPOSITORY//\//_}/test/Build/"
+          pkill -f "$host" || true
+          for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "$host" > /dev/null || exit 0; sleep 1; done
+          pkill -9 -f "$host" || true
 
+      # The Release build of a screen app, in the same VM. !cancelled() builds it after a failed
+      # test too; the job stays red. The second checkout resets the tree, so pre_build_command
+      # starts from a clean checkout, as it does in the release job.
+      - name: Fresh checkout for the Release build
+        id: fresh
+        if: ${{ !cancelled() && env.RELEASE_HERE == 'true' }}
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Pre-build command
+        id: prebuild
+        if: ${{ !cancelled() && steps.fresh.outcome == 'success' && inputs.pre_build_command != '' }}
+        env:
+          PRE_BUILD_COMMAND: ${{ inputs.pre_build_command }}
+        run: eval "$PRE_BUILD_COMMAND"
+
+      - name: Release build
+        if: ${{ !cancelled() && steps.fresh.outcome == 'success' && steps.prebuild.outcome != 'failure' }}
+        timeout-minutes: 20
+        env:
+          PROJECT: ${{ inputs.project }}
+          SCHEME: ${{ inputs.release_scheme }}
+        run: |
+          set -o pipefail
+          cache="$HOME/ci-cache/${GITHUB_REPOSITORY//\//_}"
+          case "$PROJECT" in *.xcworkspace) kind=-workspace ;; *) kind=-project ;; esac
+          xcodebuild build "$kind" "$PROJECT" -scheme "$SCHEME" -configuration Release \
+            -derivedDataPath "$cache/release" -clonedSourcePackagesDirPath "$cache/release-spm" \
+            CODE_SIGNING_ALLOWED=NO -quiet
+
+  # Release for a caller with no screen job. A caller with one builds it in "test" above.
   release:
-    if: inputs.release_scheme != '' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: inputs.release_scheme != '' && inputs.screen_scheme == '' && inputs.test_scheme == '' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ${{ fromJSON(inputs.build_runner) }}
     timeout-minutes: 20
     steps:
